@@ -614,12 +614,14 @@ func (h *HiClient) PaginateManual(
 		chunk = resp.Chunk
 		wrappedResp.NextBatch = resp.End
 	} else {
+		// A rel_type filter would also apply to indirect relations and drop
+		// reactions and edits of thread events, so the spec says to filter on
+		// the client side instead.
 		resp, err := h.Client.GetRelations(ctx, roomID, threadRoot, &mautrix.ReqGetRelations{
-			RelationType: event.RelThread,
-			Dir:          direction,
-			From:         since,
-			Limit:        limit,
-			Recurse:      true,
+			Dir:     direction,
+			From:    since,
+			Limit:   limit,
+			Recurse: true,
 		})
 		if err != nil {
 			return nil, fmt.Errorf("failed to get thread messages from server: %w", err)
@@ -627,11 +629,39 @@ func (h *HiClient) PaginateManual(
 		chunk = resp.Chunk
 		wrappedResp.NextBatch = resp.NextBatch
 	}
-	wrappedResp.Events = make([]*database.Event, len(chunk))
+	processed, err := h.processManualEvents(ctx, chunk)
+	if err != nil {
+		return nil, err
+	}
+	if threadRoot == "" {
+		wrappedResp.Events = processed
+	} else {
+		// Relations of thread events are saved above, which aggregates them
+		// onto their targets, but only the thread events themselves are returned.
+		wrappedResp.Events = make([]*database.Event, 0, len(processed))
+		for _, evt := range processed {
+			if evt.RelationType == event.RelThread && evt.RelatesTo == threadRoot {
+				wrappedResp.Events = append(wrappedResp.Events, evt)
+			}
+		}
+	}
+	wrappedResp.RelatedEvents, err = h.collectRelatedEvents(ctx, wrappedResp.Events)
+	if err != nil {
+		return nil, err
+	}
+	err = h.DB.Event.FillReactionCounts(ctx, roomID, wrappedResp.Events)
+	if err != nil {
+		return nil, fmt.Errorf("failed to fill reaction counts: %w", err)
+	}
+	return &wrappedResp, nil
+}
+
+func (h *HiClient) processManualEvents(ctx context.Context, chunk []*event.Event) ([]*database.Event, error) {
+	events := make([]*database.Event, len(chunk))
 	decryptionQueue := make(map[id.SessionID]*database.SessionRequest)
 	var err error
 	for i, evt := range chunk {
-		if wrappedResp.Events[i], err = h.processEvent(ctx, evt, nil, decryptionQueue, true); err != nil {
+		if events[i], err = h.processEvent(ctx, evt, nil, decryptionQueue, true); err != nil {
 			return nil, fmt.Errorf("failed to process event #%d: %w", i+1, err)
 		}
 	}
@@ -644,15 +674,71 @@ func (h *HiClient) PaginateManual(
 	if len(decryptionQueue) > 0 {
 		h.WakeupRequestQueue()
 	}
-	wrappedResp.RelatedEvents, err = h.collectRelatedEvents(ctx, wrappedResp.Events)
+	return events, nil
+}
+
+// GetThreads returns a page of the thread roots in a room with their thread
+// aggregations, newest activity first.
+func (h *HiClient) GetThreads(
+	ctx context.Context,
+	roomID id.RoomID,
+	include mautrix.ThreadInclude,
+	since string,
+	limit int,
+) (*jsoncmd.ThreadListResponse, error) {
+	resp, err := h.Client.GetThreads(ctx, roomID, &mautrix.ReqGetThreads{
+		Include: include,
+		From:    since,
+		Limit:   limit,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("failed to get threads from server: %w", err)
+	}
+	// processEvent drops unsigned relations, so read the aggregations first.
+	chunk := make([]*event.Event, 0, len(resp.Chunk)*2)
+	aggs := make([]*event.ThreadAggregation, len(resp.Chunk))
+	for i, root := range resp.Chunk {
+		if root.RoomID == "" {
+			root.RoomID = roomID
+		}
+		aggs[i] = root.Unsigned.Relations.GetThread()
+		chunk = append(chunk, root)
+		if latest := aggs[i].GetLatestEvent(); latest != nil {
+			if latest.RoomID == "" {
+				latest.RoomID = roomID
+			}
+			chunk = append(chunk, latest)
+		}
+	}
+	processed, err := h.processManualEvents(ctx, chunk)
 	if err != nil {
 		return nil, err
 	}
-	err = h.DB.Event.FillReactionCounts(ctx, roomID, wrappedResp.Events)
+	out := &jsoncmd.ThreadListResponse{
+		Threads:   make([]*jsoncmd.ThreadListEntry, len(resp.Chunk)),
+		NextBatch: resp.NextBatch,
+	}
+	roots := make([]*database.Event, len(resp.Chunk))
+	next := 0
+	for i := range resp.Chunk {
+		entry := &jsoncmd.ThreadListEntry{
+			Root:                    processed[next],
+			Count:                   aggs[i].GetCount(),
+			CurrentUserParticipated: aggs[i].GetCurrentUserParticipated(),
+		}
+		roots[i] = processed[next]
+		next++
+		if aggs[i].GetLatestEvent() != nil {
+			entry.LatestEvent = processed[next]
+			next++
+		}
+		out.Threads[i] = entry
+	}
+	err = h.DB.Event.FillReactionCounts(ctx, roomID, roots)
 	if err != nil {
 		return nil, fmt.Errorf("failed to fill reaction counts: %w", err)
 	}
-	return &wrappedResp, nil
+	return out, nil
 }
 
 func (h *HiClient) SearchLocal(ctx context.Context, params *jsoncmd.SearchParams) (*jsoncmd.ManualPaginationResponse, error) {
