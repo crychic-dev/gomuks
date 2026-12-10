@@ -65,6 +65,18 @@ type ManualPaginationResponse struct {
 	RelatedEvents []*database.Event `json:"related_events,omitempty"`
 }
 
+type ThreadListEntry struct {
+	Root                    *database.Event `json:"root"`
+	LatestEvent             *database.Event `json:"latest_event,omitempty"`
+	Count                   int             `json:"count"`
+	CurrentUserParticipated bool            `json:"current_user_participated"`
+}
+
+type ThreadListResponse struct {
+	Threads   []*ThreadListEntry `json:"threads"`
+	NextBatch string             `json:"next_batch,omitempty"`
+}
+
 type GetMentionsResponse struct {
 	Events        []*database.Event `json:"events"`
 	RelatedEvents []*database.Event `json:"related_events,omitempty"`
