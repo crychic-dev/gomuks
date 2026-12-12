@@ -228,12 +228,15 @@ func (h *HiClient) saveOAuthTokens(ctx context.Context, refreshToken, accessToke
 		zerolog.Ctx(ctx).Warn().Msg("No account, not saving oauth tokens")
 		return nil
 	}
-	acc.RefreshToken = refreshToken
-	acc.AccessToken = accessToken
-	acc.Expiry = jsontime.UM(expiry)
 	for {
 		err := h.DB.Account.PutRefreshToken(ctx, acc.UserID, refreshToken, accessToken, expiry)
-		if err == nil || !isDatabaseBusyError(err) {
+		if err == nil {
+			acc.RefreshToken = refreshToken
+			acc.AccessToken = accessToken
+			acc.Expiry = jsontime.UM(expiry)
+			return nil
+		}
+		if !isDatabaseBusyError(err) {
 			return err
 		}
 		zerolog.Ctx(ctx).Warn().Err(err).Msg("Failed to save refresh token, retrying")

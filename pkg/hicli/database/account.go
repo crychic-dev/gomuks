@@ -46,6 +46,7 @@ const (
 
 type AccountQuery struct {
 	*dbutil.QueryHelper[*Account]
+	tokens *tokenCipher
 }
 
 func (aq *AccountQuery) GetFirstUserID(ctx context.Context) (userID id.UserID, err error) {
@@ -61,7 +62,27 @@ func (aq *AccountQuery) GetFirstUserID(ctx context.Context) (userID id.UserID, e
 }
 
 func (aq *AccountQuery) Get(ctx context.Context, userID id.UserID) (*Account, error) {
-	return aq.QueryOne(ctx, getAccountQuery, userID)
+	account, err := aq.QueryOne(ctx, getAccountQuery, userID)
+	if err != nil || account == nil {
+		return account, err
+	}
+	if aq.tokens == nil {
+		exists, err := aq.GetDB().TableExists(ctx, "hicli_account_tokens")
+		if err != nil {
+			return nil, err
+		}
+		if !exists {
+			return account, nil
+		}
+	}
+	found, err := aq.readEncryptedTokens(ctx, account, aq.tokens)
+	if err != nil {
+		return nil, err
+	}
+	if !found && aq.tokens != nil {
+		return nil, errors.New("account tokens have not been encrypted")
+	}
+	return account, nil
 }
 
 func (aq *AccountQuery) PutNextBatch(ctx context.Context, userID id.UserID, nextBatch string) error {
@@ -69,7 +90,23 @@ func (aq *AccountQuery) PutNextBatch(ctx context.Context, userID id.UserID, next
 }
 
 func (aq *AccountQuery) PutRefreshToken(ctx context.Context, userID id.UserID, refreshToken, accessToken string, expiry time.Time) error {
-	return aq.Exec(ctx, putRefreshTokenQuery, userID, refreshToken, accessToken, expiry.UnixMilli())
+	return aq.GetDB().DoTxn(ctx, nil, func(ctx context.Context) error {
+		account, err := aq.Get(ctx, userID)
+		if err != nil {
+			return err
+		}
+		if aq.tokens == nil {
+			return aq.Exec(ctx, putRefreshTokenQuery, userID, refreshToken, accessToken, expiry.UnixMilli())
+		}
+		if account == nil {
+			return errors.New("account missing while saving refreshed tokens")
+		}
+		account.AccessToken, account.RefreshToken = accessToken, refreshToken
+		if err := aq.writeEncryptedTokens(ctx, account, aq.tokens); err != nil {
+			return err
+		}
+		return aq.Exec(ctx, "UPDATE account SET access_token='', refresh_token='', expiry=$2 WHERE user_id=$1", userID, expiry.UnixMilli())
+	})
 }
 
 func (aq *AccountQuery) PutProfile(ctx context.Context, userID id.UserID, displayname string, avatarURL id.ContentURI) error {
@@ -77,7 +114,23 @@ func (aq *AccountQuery) PutProfile(ctx context.Context, userID id.UserID, displa
 }
 
 func (aq *AccountQuery) Put(ctx context.Context, account *Account) error {
-	return aq.Exec(ctx, upsertAccountQuery, account.sqlVariables()...)
+	return aq.GetDB().DoTxn(ctx, nil, func(ctx context.Context) error {
+		stored := *account
+		if aq.tokens == nil {
+			if _, err := aq.Get(ctx, account.UserID); err != nil {
+				return err
+			}
+		} else {
+			stored.AccessToken, stored.RefreshToken = "", ""
+		}
+		if err := aq.Exec(ctx, upsertAccountQuery, stored.sqlVariables()...); err != nil {
+			return err
+		}
+		if aq.tokens != nil {
+			return aq.writeEncryptedTokens(ctx, account, aq.tokens)
+		}
+		return nil
+	})
 }
 
 type Account struct {
