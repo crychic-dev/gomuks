@@ -152,6 +152,9 @@ func (h *HiClient) Login(ctx context.Context, req *mautrix.ReqLogin) error {
 }
 
 func (h *HiClient) postLogin(ctx context.Context, acc *database.Account) error {
+	if err := h.DB.Account.Put(ctx, acc); err != nil {
+		return err
+	}
 	defer h.dispatchCurrentState()
 	h.Account = acc
 	h.Client.UserID = acc.UserID
@@ -159,11 +162,7 @@ func (h *HiClient) postLogin(ctx context.Context, acc *database.Account) error {
 	h.CryptoStore.AccountID = acc.UserID.String()
 	h.CryptoStore.DeviceID = acc.DeviceID
 	log := zerolog.Ctx(ctx)
-	log.Debug().Msg("Saving account to database after login")
-	err := h.DB.Account.Put(ctx, h.Account)
-	if err != nil {
-		return err
-	}
+	var err error
 	if acc.ClientID != "" {
 		// There's no initial_device_display_name in OAuth, so need to set it manually
 		err = h.Client.SetDeviceInfo(ctx, acc.DeviceID, &mautrix.ReqDeviceInfo{DisplayName: h.InitialDeviceDisplayName})
