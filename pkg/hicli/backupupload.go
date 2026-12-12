@@ -20,7 +20,18 @@ import (
 	"maunium.net/go/mautrix/id"
 )
 
+// SetKeyBackupUploadEnabled controls automatic uploads of room keys, which are enabled by default.
+// Restore remains available, and a batch already in progress may finish.
+func (h *HiClient) SetKeyBackupUploadEnabled(enabled bool) {
+	if wasDisabled := h.keyBackupUploadDisabled.Swap(!enabled); wasDisabled && enabled {
+		h.WakeupRequestQueue()
+	}
+}
+
 func (h *HiClient) uploadKeysToBackup(ctx context.Context) {
+	if h.keyBackupUploadDisabled.Load() {
+		return
+	}
 	log := zerolog.Ctx(ctx)
 	version := h.KeyBackupVersion
 	key := h.KeyBackupKey
@@ -37,6 +48,9 @@ func (h *HiClient) uploadKeysToBackup(ctx context.Context) {
 	}
 	log.Debug().Int("session_count", len(sessions)).Msg("Backing up megolm sessions")
 	for chunk := range slices.Chunk(sessions, 100) {
+		if h.keyBackupUploadDisabled.Load() {
+			return
+		}
 		err = h.uploadKeyBackupBatch(ctx, version, key, chunk)
 		if err != nil {
 			log.Err(err).Msg("Failed to upload key backup batch")
