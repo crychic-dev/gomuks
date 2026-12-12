@@ -52,8 +52,9 @@ type HiClient struct {
 
 	InitialDeviceDisplayName string
 
-	KeyBackupVersion id.KeyBackupVersion
-	KeyBackupKey     *backup.MegolmBackupKey
+	KeyBackupVersion        id.KeyBackupVersion
+	KeyBackupKey            *backup.MegolmBackupKey
+	keyBackupUploadDisabled atomic.Bool
 
 	PushRules  atomic.Pointer[pushrules.PushRuleset]
 	SyncStatus atomic.Pointer[jsoncmd.SyncStatus]
