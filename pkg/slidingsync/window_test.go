@@ -23,6 +23,9 @@ func TestWindow(t *testing.T) {
 	if w.Growing() {
 		t.Error("still growing after covering every room")
 	}
+	if covered, count := w.Progress(); covered != 251 || count != 251 {
+		t.Errorf("progress = %d/%d", covered, count)
+	}
 	w.Reset()
 	if r := w.Range(); r == nil || *r != [2]int{0, 19} {
 		t.Errorf("after reset range = %v", r)

@@ -83,16 +83,26 @@ func (h *HiClient) runSlidingSync(ctx context.Context) error {
 		h.slidingConn = &slidingsync.Conn{Client: h.Client, LazyWildcardState: slidingLazyWildcardState}
 	}
 	window := slidingsync.Window{First: slidingFirstBatch, Batch: slidingBatch}
+	resetWindow := func() {
+		window.Reset()
+		if h.VerificationState.IsVerified {
+			// Report loading before the first response, whose count is not known yet.
+			h.slidingProgress.Store(&SlidingProgress{})
+		}
+	}
+	resetWindow()
 	lastResponse := time.Now()
 	// After a failure, return immediately so the sync status recovers without waiting for new events.
 	failing := true
 	for {
 		if time.Since(lastResponse) > slidingRecoverAfter {
-			window.Reset()
+			resetWindow()
 		}
 		// Unverified devices send no list, so there is no window to grow.
 		growing := h.VerificationState.IsVerified && window.Growing()
-		req := h.slidingRequest(cursors, failing || growing, window.Range())
+		// The first request only fetches the first batch so the room list appears quickly.
+		_, listed := window.Progress()
+		req := h.slidingRequest(cursors, failing || growing, window.Range(), listed > 0)
 		reqCtx, cancelReq := context.WithCancel(ctx)
 		h.setSlidingRequestCancel(cancelReq)
 		resp, err := h.slidingConn.Sync(reqCtx, req)
@@ -107,7 +117,7 @@ func (h *HiClient) runSlidingSync(ctx context.Context) error {
 		} else if slidingsync.IsUnknownPos(err) {
 			log.Warn().Msg("Sliding sync connection expired, starting a new one")
 			cursors.Pos = ""
-			window.Reset()
+			resetWindow()
 			continue
 		} else if err != nil {
 			failing = true
@@ -130,6 +140,12 @@ func (h *HiClient) runSlidingSync(ctx context.Context) error {
 		if len(stubs) > 0 {
 			log.Warn().Int("rooms", len(stubs)).Msg("Ignoring deleted state entries from sliding sync")
 		}
+		// Update progress first so the event handlers of this response already see it.
+		if list, ok := resp.Lists[slidingListName]; ok {
+			window.Update(list.Count)
+			covered, count := window.Progress()
+			h.slidingProgress.Store(&SlidingProgress{Covered: covered, Total: count, Done: !window.Growing()})
+		}
 		if err = syncer.ProcessResponse(ctx, v3Resp, cursors.Pos); err != nil {
 			return err
 		}
@@ -139,9 +155,6 @@ func (h *HiClient) runSlidingSync(ctx context.Context) error {
 		}
 		if err = h.SlidingCursors.Save(cursors); err != nil {
 			return err
-		}
-		if list, ok := resp.Lists[slidingListName]; ok {
-			window.Update(list.Count)
 		}
 	}
 }
@@ -166,7 +179,21 @@ func (h *HiClient) setSlidingRequestCancel(cancel context.CancelFunc) {
 	h.slidingLock.Unlock()
 }
 
-func (h *HiClient) slidingRequest(cursors slidingsync.Cursors, immediate bool, listRange *[2]int) *slidingsync.Request {
+// SlidingProgress reports how much of the room list sliding sync has loaded.
+// Total is zero until the first response reports the room count.
+type SlidingProgress struct {
+	Covered int
+	Total   int
+	Done    bool
+}
+
+// SlidingProgress returns the room list loading progress, or nil when sliding
+// sync is not loading a room list.
+func (h *HiClient) SlidingProgress() *SlidingProgress {
+	return h.slidingProgress.Load()
+}
+
+func (h *HiClient) slidingRequest(cursors slidingsync.Cursors, immediate bool, listRange *[2]int, withRecent bool) *slidingsync.Request {
 	req := &slidingsync.Request{
 		ConnID:      slidingConnID,
 		Pos:         cursors.Pos,
@@ -192,10 +219,12 @@ func (h *HiClient) slidingRequest(cursors slidingsync.Cursors, immediate bool, l
 			RoomConfig: slidingsync.RoomConfig{TimelineLimit: slidingListTimelineLimit, RequiredState: allState},
 			Range:      listRange,
 		},
-		slidingRecentListName: {
+	}
+	if withRecent {
+		req.Lists[slidingRecentListName] = slidingsync.ListConfig{
 			RoomConfig: slidingsync.RoomConfig{TimelineLimit: slidingRecentTimelineLimit, RequiredState: allState},
 			Range:      &[2]int{0, slidingRecentRooms - 1},
-		},
+		}
 	}
 	h.slidingLock.Lock()
 	defer h.slidingLock.Unlock()
