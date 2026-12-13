@@ -18,8 +18,13 @@ const (
 	slidingConnID      = "hicli"
 	slidingListName    = "all"
 	slidingPollTimeout = 30 * time.Second
-	// One event is enough for the room list preview; opening a room subscribes to more.
+	// The all list keeps one event per room. The recent list gives the most
+	// active rooms enough history for previews and unread counts, as suggested
+	// in MSC4186 under "Changes to timeline_limit".
 	slidingListTimelineLimit         = 1
+	slidingRecentListName            = "recent"
+	slidingRecentRooms               = 100
+	slidingRecentTimelineLimit       = 20
 	slidingSubscriptionTimelineLimit = 20
 	slidingFirstBatch                = 20
 	slidingBatch                     = 100
@@ -186,6 +191,10 @@ func (h *HiClient) slidingRequest(cursors slidingsync.Cursors, immediate bool, l
 		slidingListName: {
 			RoomConfig: slidingsync.RoomConfig{TimelineLimit: slidingListTimelineLimit, RequiredState: allState},
 			Range:      listRange,
+		},
+		slidingRecentListName: {
+			RoomConfig: slidingsync.RoomConfig{TimelineLimit: slidingRecentTimelineLimit, RequiredState: allState},
+			Range:      &[2]int{0, slidingRecentRooms - 1},
 		},
 	}
 	h.slidingLock.Lock()
