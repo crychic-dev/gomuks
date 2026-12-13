@@ -2,20 +2,30 @@ package hicli
 
 import (
 	"context"
+	"slices"
 	"time"
 
 	"github.com/rs/zerolog"
 	"go.mau.fi/util/ptr"
 	"maunium.net/go/mautrix/event"
+	"maunium.net/go/mautrix/id"
 
 	"go.mau.fi/gomuks/pkg/slidingsync"
 )
 
+// The list and subscription settings follow Element X (matrix-rust-sdk RoomListService).
 const (
 	slidingConnID      = "hicli"
+	slidingListName    = "all"
 	slidingPollTimeout = 30 * time.Second
-	// Matches the /v3/sync filter in hiSyncer.GetFilterJSON.
-	slidingTimelineLimit = 100
+	// One event is enough for the room list preview; opening a room subscribes to more.
+	slidingListTimelineLimit         = 1
+	slidingSubscriptionTimelineLimit = 20
+	slidingFirstBatch                = 20
+	slidingBatch                     = 100
+	// After this long without a response, catching up the whole window at once
+	// would be slow, so the window starts over from the first batch.
+	slidingRecoverAfter = 30 * time.Minute
 )
 
 // slidingLazyWildcardState lists the state hicli and its clients read, for servers
@@ -67,15 +77,32 @@ func (h *HiClient) runSlidingSync(ctx context.Context) error {
 	if h.slidingConn == nil {
 		h.slidingConn = &slidingsync.Conn{Client: h.Client, LazyWildcardState: slidingLazyWildcardState}
 	}
+	window := slidingsync.Window{First: slidingFirstBatch, Batch: slidingBatch}
+	lastResponse := time.Now()
 	// After a failure, return immediately so the sync status recovers without waiting for new events.
 	failing := true
 	for {
-		resp, err := h.slidingConn.Sync(ctx, h.slidingRequest(cursors, failing))
+		if time.Since(lastResponse) > slidingRecoverAfter {
+			window.Reset()
+		}
+		// Unverified devices send no list, so there is no window to grow.
+		growing := h.VerificationState.IsVerified && window.Growing()
+		req := h.slidingRequest(cursors, failing || growing, window.Range())
+		reqCtx, cancelReq := context.WithCancel(ctx)
+		h.setSlidingRequestCancel(cancelReq)
+		resp, err := h.slidingConn.Sync(reqCtx, req)
+		h.setSlidingRequestCancel(nil)
+		resubscribed := reqCtx.Err() != nil
+		cancelReq()
 		if ctx.Err() != nil {
 			return ctx.Err()
+		} else if resubscribed {
+			// Subscriptions changed mid-request; resend with the same pos and drop any response.
+			continue
 		} else if slidingsync.IsUnknownPos(err) {
 			log.Warn().Msg("Sliding sync connection expired, starting a new one")
 			cursors.Pos = ""
+			window.Reset()
 			continue
 		} else if err != nil {
 			failing = true
@@ -93,6 +120,7 @@ func (h *HiClient) runSlidingSync(ctx context.Context) error {
 			continue
 		}
 		failing = false
+		lastResponse = time.Now()
 		v3Resp, stubs := slidingsync.ToRespSync(resp, h.Account.NextBatch)
 		if len(stubs) > 0 {
 			log.Warn().Int("rooms", len(stubs)).Msg("Ignoring deleted state entries from sliding sync")
@@ -107,10 +135,33 @@ func (h *HiClient) runSlidingSync(ctx context.Context) error {
 		if err = h.SlidingCursors.Save(cursors); err != nil {
 			return err
 		}
+		if list, ok := resp.Lists[slidingListName]; ok {
+			window.Update(list.Count)
+		}
 	}
 }
 
-func (h *HiClient) slidingRequest(cursors slidingsync.Cursors, immediate bool) *slidingsync.Request {
+// SetSlidingSubscriptions sets the rooms that sync with a longer timeline, such
+// as the room the user has open. A request in flight is resent right away.
+func (h *HiClient) SetSlidingSubscriptions(roomIDs []id.RoomID) {
+	h.slidingLock.Lock()
+	defer h.slidingLock.Unlock()
+	if slices.Equal(h.slidingSubscriptions, roomIDs) {
+		return
+	}
+	h.slidingSubscriptions = slices.Clone(roomIDs)
+	if h.slidingRequestCancel != nil {
+		h.slidingRequestCancel()
+	}
+}
+
+func (h *HiClient) setSlidingRequestCancel(cancel context.CancelFunc) {
+	h.slidingLock.Lock()
+	h.slidingRequestCancel = cancel
+	h.slidingLock.Unlock()
+}
+
+func (h *HiClient) slidingRequest(cursors slidingsync.Cursors, immediate bool, listRange *[2]int) *slidingsync.Request {
 	req := &slidingsync.Request{
 		ConnID:      slidingConnID,
 		Pos:         cursors.Pos,
@@ -127,15 +178,25 @@ func (h *HiClient) slidingRequest(cursors slidingsync.Cursors, immediate bool) *
 		req.Timeout = int(slidingPollTimeout.Milliseconds())
 	}
 	// Unverified devices only sync encryption data, like the /v3 filter.
-	if h.VerificationState.IsVerified {
-		req.Lists = map[string]slidingsync.ListConfig{
-			"all": {RoomConfig: slidingsync.RoomConfig{
-				TimelineLimit: slidingTimelineLimit,
-				RequiredState: slidingsync.RequiredState{
-					Include:     []slidingsync.StateMatcher{{}},
-					LazyMembers: true,
-				},
-			}},
+	if !h.VerificationState.IsVerified {
+		return req
+	}
+	allState := slidingsync.RequiredState{Include: []slidingsync.StateMatcher{{}}, LazyMembers: true}
+	req.Lists = map[string]slidingsync.ListConfig{
+		slidingListName: {
+			RoomConfig: slidingsync.RoomConfig{TimelineLimit: slidingListTimelineLimit, RequiredState: allState},
+			Range:      listRange,
+		},
+	}
+	h.slidingLock.Lock()
+	defer h.slidingLock.Unlock()
+	if len(h.slidingSubscriptions) > 0 {
+		req.RoomSubscriptions = make(map[id.RoomID]slidingsync.RoomConfig, len(h.slidingSubscriptions))
+		for _, roomID := range h.slidingSubscriptions {
+			req.RoomSubscriptions[roomID] = slidingsync.RoomConfig{
+				TimelineLimit: slidingSubscriptionTimelineLimit,
+				RequiredState: allState,
+			}
 		}
 	}
 	return req

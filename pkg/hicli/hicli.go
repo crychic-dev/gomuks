@@ -75,6 +75,10 @@ type HiClient struct {
 	SlidingCursors slidingsync.CursorStore
 	slidingConn    *slidingsync.Conn
 
+	slidingLock          sync.Mutex
+	slidingSubscriptions []id.RoomID
+	slidingRequestCancel context.CancelFunc
+
 	firstSyncReceived     bool
 	sendInitSyncToClients bool
 	syncingID             int
