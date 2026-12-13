@@ -137,6 +137,20 @@ func (ts *sendTestServer) stored(t *testing.T, txnID string) *database.Event {
 	return evt
 }
 
+func TestAsyncSendPreservesLocalEcho(t *testing.T) {
+	ts := newSendTestServer(t)
+	echo := ts.send(t)
+	ts.waitStarted(t, echo.TransactionID)
+	localID := echo.ID
+	close(ts.release)
+	if sc := ts.waitComplete(t, echo.TransactionID); sc.Error != nil || sc.Event.ID != "$sent" {
+		t.Fatalf("send = %s, %v; want $sent", sc.Event.ID, sc.Error)
+	}
+	if echo.ID != localID {
+		t.Fatalf("local echo changed from %s to %s", localID, echo.ID)
+	}
+}
+
 func TestCancelQueuedSend(t *testing.T) {
 	ts := newSendTestServer(t)
 	first := ts.send(t)

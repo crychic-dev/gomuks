@@ -398,7 +398,7 @@ func (h *HiClient) Resend(ctx context.Context, txnID string) (*database.Event, e
 	}
 	dbEvt.SendError = ""
 	sendCtx := h.trackSendLocked(ctx, txnID)
-	go h.actuallySend(sendCtx, room, dbEvt, event.Type{Type: dbEvt.Type, Class: event.MessageEventType}, false, false)
+	go h.actuallySend(sendCtx, room, ptr.Clone(dbEvt), event.Type{Type: dbEvt.Type, Class: event.MessageEventType}, false, false)
 	return dbEvt, nil
 }
 
@@ -540,7 +540,7 @@ func (h *HiClient) send(
 	if synchronous {
 		h.actuallySend(sendCtx, room, dbEvt, evtType, true, overrideTimestamp)
 	} else {
-		go h.actuallySend(sendCtx, room, dbEvt, evtType, false, overrideTimestamp)
+		go h.actuallySend(sendCtx, room, ptr.Clone(dbEvt), evtType, false, overrideTimestamp)
 	}
 	return dbEvt, nil
 }
