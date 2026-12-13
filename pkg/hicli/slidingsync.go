@@ -104,6 +104,9 @@ func (h *HiClient) runSlidingSync(ctx context.Context) error {
 		_, listed := window.Progress()
 		req := h.slidingRequest(cursors, failing || growing, window.Range(), listed > 0)
 		reqCtx, cancelReq := context.WithCancel(ctx)
+		// Resubscribing cancels requests on purpose, which mautrix logs as a
+		// warning with the whole body. Real failures still reach OnFailedSync.
+		reqCtx = log.Level(zerolog.ErrorLevel).WithContext(reqCtx)
 		h.setSlidingRequestCancel(cancelReq)
 		resp, err := h.slidingConn.Sync(reqCtx, req)
 		h.setSlidingRequestCancel(nil)
