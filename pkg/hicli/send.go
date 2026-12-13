@@ -13,7 +13,6 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/rs/zerolog"
@@ -378,6 +377,11 @@ func (h *HiClient) Send(
 }
 
 func (h *HiClient) Resend(ctx context.Context, txnID string) (*database.Event, error) {
+	h.sendCancelsLock.Lock()
+	defer h.sendCancelsLock.Unlock()
+	if _, inFlight := h.sendCancels[txnID]; inFlight {
+		return nil, fmt.Errorf("event is already being sent")
+	}
 	dbEvt, err := h.DB.Event.GetByTransactionID(ctx, txnID)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get event by transaction ID: %w", err)
@@ -393,8 +397,63 @@ func (h *HiClient) Resend(ctx context.Context, txnID string) (*database.Event, e
 		return nil, fmt.Errorf("unknown room")
 	}
 	dbEvt.SendError = ""
-	go h.actuallySend(context.WithoutCancel(ctx), room, dbEvt, event.Type{Type: dbEvt.Type, Class: event.MessageEventType}, false, false)
+	sendCtx := h.trackSendLocked(ctx, txnID)
+	go h.actuallySend(sendCtx, room, dbEvt, event.Type{Type: dbEvt.Type, Class: event.MessageEventType}, false, false)
 	return dbEvt, nil
+}
+
+// ErrSendCanceled is the SendComplete error of a local echo that CancelSend
+// deleted before it reached the homeserver.
+var ErrSendCanceled = errors.New("send canceled")
+
+// errCancelRequested is the context cause CancelSend gives an in-flight send.
+// The HTTP error of an aborted request wraps this cause, so it must differ
+// from ErrSendCanceled or an aborted request would read as a deletion.
+var errCancelRequested = errors.New("canceled by user")
+
+// CancelSend cancels an unsent local echo. A queued or encrypting send and a
+// failed send are deleted and reported as a SendComplete with ErrSendCanceled.
+// A send whose request has already started is aborted and fails normally
+// instead, because the homeserver may have received it.
+func (h *HiClient) CancelSend(ctx context.Context, txnID string) error {
+	h.sendCancelsLock.Lock()
+	if cancel, inFlight := h.sendCancels[txnID]; inFlight {
+		cancel(errCancelRequested)
+		h.sendCancelsLock.Unlock()
+		return nil
+	}
+	dbEvt, err := h.DB.Event.GetByTransactionID(ctx, txnID)
+	if err == nil && dbEvt != nil && !strings.HasPrefix(dbEvt.ID.String(), "~") {
+		err = fmt.Errorf("event was already sent successfully")
+	} else if err == nil && dbEvt != nil {
+		err = h.DB.Event.DeleteUnsent(ctx, dbEvt.RowID)
+	}
+	h.sendCancelsLock.Unlock()
+	if err != nil {
+		return err
+	} else if dbEvt == nil {
+		return fmt.Errorf("unknown transaction ID")
+	}
+	h.EventHandler(&jsoncmd.SendComplete{Event: dbEvt, Error: ErrSendCanceled})
+	return nil
+}
+
+// trackSendLocked returns the context of a send that CancelSend can cancel.
+// sendCancelsLock must be held.
+func (h *HiClient) trackSendLocked(ctx context.Context, txnID string) context.Context {
+	ctx, cancel := context.WithCancelCause(context.WithoutCancel(ctx))
+	h.sendCancels[txnID] = cancel
+	return ctx
+}
+
+func (h *HiClient) untrackSend(txnID string) {
+	h.sendCancelsLock.Lock()
+	cancel := h.sendCancels[txnID]
+	delete(h.sendCancels, txnID)
+	h.sendCancelsLock.Unlock()
+	if cancel != nil {
+		cancel(nil)
+	}
 }
 
 func (h *HiClient) send(
@@ -453,8 +512,14 @@ func (h *HiClient) send(
 	if overrideEditSource != "" && dbEvt.LocalContent != nil {
 		dbEvt.LocalContent.EditSource = overrideEditSource
 	}
+	// Track the send before inserting it, so CancelSend never finds an
+	// untracked row whose send is about to start.
+	h.sendCancelsLock.Lock()
+	sendCtx := h.trackSendLocked(ctx, txnID)
+	h.sendCancelsLock.Unlock()
 	_, err = h.DB.Event.Insert(ctx, dbEvt)
 	if err != nil {
+		h.untrackSend(txnID)
 		return nil, fmt.Errorf("failed to insert event into database: %w", err)
 	}
 	h.cacheMedia(ctx, mautrixEvt, dbEvt.RowID)
@@ -469,19 +534,21 @@ func (h *HiClient) send(
 		}
 	}()
 	if synchronous {
-		h.actuallySend(ctx, room, dbEvt, evtType, true, overrideTimestamp)
+		h.actuallySend(sendCtx, room, dbEvt, evtType, true, overrideTimestamp)
 	} else {
-		go h.actuallySend(ctx, room, dbEvt, evtType, false, overrideTimestamp)
+		go h.actuallySend(sendCtx, room, dbEvt, evtType, false, overrideTimestamp)
 	}
 	return dbEvt, nil
 }
 
-func (h *HiClient) getSendLock(roomID id.RoomID) *sync.Mutex {
+// getSendLock returns the room's send semaphore. A channel instead of a mutex
+// lets a canceled send leave the queue without waiting for its turn.
+func (h *HiClient) getSendLock(roomID id.RoomID) chan struct{} {
 	h.sendLockLock.Lock()
 	defer h.sendLockLock.Unlock()
 	l, ok := h.sendLock[roomID]
 	if !ok {
-		l = &sync.Mutex{}
+		l = make(chan struct{}, 1)
 		h.sendLock[roomID] = l
 	}
 	return l
@@ -495,15 +562,19 @@ func (h *HiClient) actuallySend(
 	synchronous bool,
 	overrideTimestamp bool,
 ) {
-	if !synchronous {
-		l := h.getSendLock(room.ID)
-		l.Lock()
-		defer l.Unlock()
-	}
+	// Database writes must still land after CancelSend cancels ctx.
+	dbCtx := context.WithoutCancel(ctx)
 	var err error
+	var requestStarted bool
+	var release func()
 	defer func() {
-		if dbEvt.SendError != "" {
-			err2 := h.DB.Event.UpdateSendError(ctx, dbEvt.RowID, dbEvt.SendError)
+		if !requestStarted && errors.Is(context.Cause(ctx), errCancelRequested) {
+			err = ErrSendCanceled
+			if err2 := h.DB.Event.DeleteUnsent(dbCtx, dbEvt.RowID); err2 != nil {
+				zerolog.Ctx(ctx).Err(err2).Msg("Failed to delete canceled event from database")
+			}
+		} else if dbEvt.SendError != "" {
+			err2 := h.DB.Event.UpdateSendError(dbCtx, dbEvt.RowID, dbEvt.SendError)
 			if err2 != nil {
 				zerolog.Ctx(ctx).Err(err2).AnErr("send_error", err).
 					Msg("Failed to update send error in database after sending failed")
@@ -515,7 +586,22 @@ func (h *HiClient) actuallySend(
 				Error: err,
 			})
 		}
+		// Untrack only after SendComplete, so a CancelSend that finds no
+		// tracked send can delete the row without racing this report.
+		h.untrackSend(dbEvt.TransactionID)
+		if release != nil {
+			release()
+		}
 	}()
+	if !synchronous {
+		l := h.getSendLock(room.ID)
+		select {
+		case l <- struct{}{}:
+			release = func() { <-l }
+		case <-ctx.Done():
+			return
+		}
+	}
 	var sendContent json.RawMessage
 	if dbEvt.Decrypted != nil && len(dbEvt.Content) <= 2 {
 		var encryptedContent *event.EncryptedEventContent
@@ -534,7 +620,7 @@ func (h *HiClient) actuallySend(
 			return
 		}
 		sendContent = dbEvt.Content
-		err = h.DB.Event.UpdateEncryptedContent(ctx, dbEvt)
+		err = h.DB.Event.UpdateEncryptedContent(dbCtx, dbEvt)
 		if err != nil {
 			dbEvt.SendError = fmt.Sprintf("failed to save event after encryption: %v", err)
 			zerolog.Ctx(ctx).Err(err).Msg("Failed to save event after encryption")
@@ -551,6 +637,10 @@ func (h *HiClient) actuallySend(
 	if overrideTimestamp {
 		req.Timestamp = dbEvt.Timestamp.UnixMilli()
 	}
+	if ctx.Err() != nil {
+		return
+	}
+	requestStarted = true
 	resp, err = h.Client.SendMessageEvent(ctx, room.ID, evtType, sendContent, req)
 	if err != nil {
 		dbEvt.SendError = err.Error()
@@ -558,7 +648,7 @@ func (h *HiClient) actuallySend(
 		return
 	}
 	dbEvt.ID = resp.EventID
-	err = h.DB.Event.UpdateID(ctx, dbEvt.RowID, dbEvt.ID)
+	err = h.DB.Event.UpdateID(dbCtx, dbEvt.RowID, dbEvt.ID)
 	if err != nil {
 		err = fmt.Errorf("failed to update event ID in database: %w", err)
 	}

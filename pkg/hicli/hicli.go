@@ -103,8 +103,11 @@ type HiClient struct {
 	paginationInterrupterLock sync.Mutex
 	paginationInterrupter     map[id.RoomID]context.CancelCauseFunc
 
-	sendLock     map[id.RoomID]*sync.Mutex
+	sendLock     map[id.RoomID]chan struct{}
 	sendLockLock sync.Mutex
+
+	sendCancelsLock sync.Mutex
+	sendCancels     map[string]context.CancelCauseFunc
 
 	directChatLock      sync.RWMutex
 	directChatMalformed bool
@@ -178,7 +181,8 @@ func New(rawDB, cryptoDB *dbutil.Database, log zerolog.Logger, pickleKey []byte,
 		requestQueueWakeup:     make(chan struct{}, 1),
 		jsonRequests:           make(map[int64]context.CancelCauseFunc),
 		paginationInterrupter:  make(map[id.RoomID]context.CancelCauseFunc),
-		sendLock:               make(map[id.RoomID]*sync.Mutex),
+		sendLock:               make(map[id.RoomID]chan struct{}),
+		sendCancels:            make(map[string]context.CancelCauseFunc),
 
 		roomPerMessageProfiles: exsync.NewMap[id.RoomID, *event.PerMessageProfilesEventContent](),
 

@@ -90,6 +90,7 @@ const (
 		RETURNING rowid
 	`
 	updateEventSendErrorQuery        = `UPDATE event SET send_error = $2 WHERE rowid = $1`
+	deleteUnsentEventQuery           = `DELETE FROM event WHERE rowid = $1 AND event_id LIKE '~%'`
 	updateEventIDQuery               = `UPDATE event SET event_id = $2, send_error = NULL WHERE rowid=$1`
 	updateEventDecryptedQuery        = `UPDATE event SET decrypted = $2, decrypted_type = $3, decryption_error = NULL, unread_type = $4, local_content = $5 WHERE rowid = $1`
 	updateEventLocalContentQuery     = `UPDATE event SET local_content = $2 WHERE rowid = $1`
@@ -289,6 +290,11 @@ func (eq *EventQuery) UpdateID(ctx context.Context, rowID EventRowID, newID id.E
 
 func (eq *EventQuery) UpdateSendError(ctx context.Context, rowID EventRowID, sendError string) error {
 	return eq.Exec(ctx, updateEventSendErrorQuery, rowID, sendError)
+}
+
+// DeleteUnsent deletes a local echo that never got a server event ID.
+func (eq *EventQuery) DeleteUnsent(ctx context.Context, rowID EventRowID) error {
+	return eq.Exec(ctx, deleteUnsentEventQuery, rowID)
 }
 
 func (eq *EventQuery) UpdateDecrypted(ctx context.Context, evt *Event) error {
