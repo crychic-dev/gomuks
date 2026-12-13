@@ -39,14 +39,15 @@ import (
 )
 
 type HiClient struct {
-	DB          *database.Database
-	CryptoDB    *dbutil.Database
-	Account     *database.Account
-	Client      *mautrix.Client
-	Crypto      *crypto.OlmMachine
-	CryptoStore *crypto.SQLCryptoStore
-	ClientStore *database.ClientStateStore
-	Log         zerolog.Logger
+	ForgetForcedUponLeave atomic.Bool
+	DB                    *database.Database
+	CryptoDB              *dbutil.Database
+	Account               *database.Account
+	Client                *mautrix.Client
+	Crypto                *crypto.OlmMachine
+	CryptoStore           *crypto.SQLCryptoStore
+	ClientStore           *database.ClientStateStore
+	Log                   zerolog.Logger
 
 	Initialized       *exsync.Event
 	VerificationState jsoncmd.VerificationState
@@ -81,6 +82,10 @@ type HiClient struct {
 	slidingRequestCancel context.CancelFunc
 
 	firstSyncReceived     bool
+	leftSnapshotChecked   bool
+	leftStateLock         sync.RWMutex
+	forgottenRooms        map[id.RoomID]struct{}
+	leaveFallback         map[id.RoomID]*database.LeaveInfo
 	sendInitSyncToClients bool
 	syncingID             int
 	syncLock              sync.Mutex

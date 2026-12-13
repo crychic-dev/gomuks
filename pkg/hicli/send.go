@@ -301,7 +301,7 @@ Loop:
 }
 
 func (h *HiClient) MarkRead(ctx context.Context, roomID id.RoomID, eventID id.EventID, receiptType event.ReceiptType, threadID string) error {
-	room, err := h.DB.Room.Get(ctx, roomID)
+	room, err := h.DB.Room.GetJoined(ctx, roomID)
 	if err != nil {
 		return fmt.Errorf("failed to get room metadata: %w", err)
 	} else if room == nil {
@@ -348,7 +348,7 @@ func (h *HiClient) SetState(
 	content any,
 	extra ...mautrix.ReqSendEvent,
 ) (id.EventID, error) {
-	room, err := h.DB.Room.Get(ctx, roomID)
+	room, err := h.DB.Room.GetJoined(ctx, roomID)
 	if err != nil {
 		return "", fmt.Errorf("failed to get room metadata: %w", err)
 	} else if room == nil {
@@ -390,7 +390,7 @@ func (h *HiClient) Resend(ctx context.Context, txnID string) (*database.Event, e
 	} else if dbEvt.ID != "" && !strings.HasPrefix(dbEvt.ID.String(), "~") {
 		return nil, fmt.Errorf("event was already sent successfully")
 	}
-	room, err := h.DB.Room.Get(ctx, dbEvt.RoomID)
+	room, err := h.DB.Room.GetJoined(ctx, dbEvt.RoomID)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get room metadata: %w", err)
 	} else if room == nil {
@@ -470,7 +470,7 @@ func (h *HiClient) send(
 	synchronous bool,
 	ts int64,
 ) (*database.Event, error) {
-	room, err := h.DB.Room.Get(ctx, roomID)
+	room, err := h.DB.Room.GetJoined(ctx, roomID)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get room metadata: %w", err)
 	} else if room == nil {
@@ -682,7 +682,7 @@ func (h *HiClient) EnsureGroupSessionShared(ctx context.Context, roomID id.RoomI
 		return fmt.Errorf("failed to get previous outbound group session: %w", err)
 	} else if session != nil && session.Shared && !session.Expired() {
 		return nil
-	} else if roomMeta, err := h.DB.Room.Get(ctx, roomID); err != nil {
+	} else if roomMeta, err := h.DB.Room.GetJoined(ctx, roomID); err != nil {
 		return fmt.Errorf("failed to get room metadata: %w", err)
 	} else if roomMeta == nil {
 		return fmt.Errorf("unknown room")

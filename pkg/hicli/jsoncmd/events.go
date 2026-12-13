@@ -90,7 +90,9 @@ type SyncComplete struct {
 	AccountData map[event.Type]*database.AccountData `json:"account_data,omitempty"`
 	// List of rooms that the user is participating in that have new data available.
 	Rooms map[id.RoomID]*SyncRoom `json:"rooms,omitempty"`
-	// List of rooms that the user has left. The frontend should delete all state associated with these rooms.
+	// ArchivedRooms holds retained history metadata, including the full archive on initial sync.
+	ArchivedRooms []*database.Room `json:"archived_rooms,omitempty"`
+	// Remove these IDs from joined rooms. IDs absent from ArchivedRooms were purged.
 	LeftRooms []id.RoomID `json:"left_rooms,omitempty"`
 	// List of new rooms that the user has been invited to.
 	InvitedRooms []*database.InvitedRoom `json:"invited_rooms,omitempty"`
@@ -117,7 +119,7 @@ func (c *SyncComplete) Notifications(yield func(*SyncNotification) bool) {
 }
 
 func (c *SyncComplete) IsEmpty() bool {
-	return len(c.Rooms) == 0 && len(c.LeftRooms) == 0 && len(c.InvitedRooms) == 0 && len(c.AccountData) == 0 && len(c.ToDevice) == 0
+	return len(c.ArchivedRooms) == 0 && len(c.Rooms) == 0 && len(c.LeftRooms) == 0 && len(c.InvitedRooms) == 0 && len(c.AccountData) == 0 && len(c.ToDevice) == 0
 }
 
 type SyncStatusType string

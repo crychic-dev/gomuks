@@ -22,12 +22,14 @@ const (
 		FROM space_edge
 		-- This check should be redundant thanks to parent_validated and validation before insert for children
 		--INNER JOIN room ON space_id = room.room_id AND room.room_type = 'm.space'
-		WHERE (space_id = $1 OR $1 = '') AND (child_event_rowid IS NOT NULL OR parent_validated)
+		WHERE space_id NOT IN (SELECT room_id FROM left_room)
+			AND child_id NOT IN (SELECT room_id FROM left_room)
+			AND (space_id = $1 OR $1 = '') AND (child_event_rowid IS NOT NULL OR parent_validated)
 		ORDER BY space_id, "order", child_id
 	`
 	getTopLevelSpaces = `
 		SELECT space_id
-		FROM (SELECT room_id AS space_id FROM room WHERE room_type='m.space') outeredge
+		FROM (SELECT room_id AS space_id FROM room WHERE room_id NOT IN (SELECT room_id FROM left_room) AND room_type='m.space') outeredge
 		LEFT JOIN room_account_data ON
 			room_account_data.user_id = $1
 			AND room_account_data.room_id = outeredge.space_id
@@ -35,7 +37,7 @@ const (
 		WHERE NOT EXISTS(
 			SELECT 1
 			FROM space_edge inneredge
-			INNER JOIN room ON inneredge.space_id = room.room_id
+			INNER JOIN room ON inneredge.space_id = room.room_id AND room.room_id NOT IN (SELECT room_id FROM left_room)
 			WHERE inneredge.child_id = outeredge.space_id
 				AND (inneredge.child_event_rowid IS NOT NULL OR inneredge.parent_validated)
 		) AND EXISTS(SELECT 1 FROM room WHERE room_id = space_id AND room_type = 'm.space')

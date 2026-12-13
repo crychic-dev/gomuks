@@ -108,6 +108,11 @@ func (h *HiClient) GetCatchupSync(ctx context.Context, since int64) (*jsoncmd.Sy
 	if err != nil {
 		return nil, fmt.Errorf("failed to get invited rooms: %w", err)
 	}
+	payload.ArchivedRooms, err = h.DB.Room.GetArchivedSince(ctx, since)
+	if err != nil {
+		return nil, err
+	}
+	h.populateArchivedRooms(ctx, payload.ArchivedRooms)
 	payload.LeftRooms, err = h.DB.Room.GetLeftRoomsSince(ctx, since)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get left rooms: %w", err)
@@ -132,6 +137,7 @@ func (h *HiClient) GetCatchupSync(ctx context.Context, since int64) (*jsoncmd.Sy
 		return nil, fmt.Errorf("failed to get space edges: %w", err)
 	}
 	payload.SpaceEdges = make(map[id.RoomID][]*database.SpaceEdge, 0)
+
 	for _, room := range rooms {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
@@ -213,6 +219,12 @@ func (h *HiClient) GetInitialSync(ctx context.Context, batchSize int, catchupSin
 					payload.SpaceEdges[room.ID] = []*database.SpaceEdge{}
 				}
 			}
+			payload.ArchivedRooms, err = h.DB.Room.GetArchivedSince(ctx, 0)
+			if err != nil {
+				zerolog.Ctx(ctx).Err(err).Msg("Failed to load archived rooms")
+				return
+			}
+			h.populateArchivedRooms(ctx, payload.ArchivedRooms)
 			payload.InvitedRooms, err = h.DB.InvitedRoom.GetAll(ctx)
 			if err != nil {
 				if ctx.Err() == nil {

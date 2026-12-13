@@ -70,6 +70,10 @@ func (h *HiClient) runSync(ctx context.Context) error {
 	return h.Client.SyncWithContext(ctx)
 }
 
+// The v3 shape has no membership field for a ban without a member event,
+// and extensions alone do not imply a join.
+type slidingMembershipKey struct{}
+
 func (h *HiClient) runSlidingSync(ctx context.Context) error {
 	log := zerolog.Ctx(ctx)
 	// Use the configured syncer so wrappers installed by the embedding app still see every response.
@@ -149,7 +153,12 @@ func (h *HiClient) runSlidingSync(ctx context.Context) error {
 			covered, count := window.Progress()
 			h.slidingProgress.Store(&SlidingProgress{Covered: covered, Total: count, Done: !window.Growing()})
 		}
-		if err = syncer.ProcessResponse(ctx, v3Resp, cursors.Pos); err != nil {
+		membership := make(map[id.RoomID]event.Membership, len(resp.Rooms))
+		for rid, room := range resp.Rooms {
+			membership[rid] = room.Membership
+		}
+		syncCtx := context.WithValue(ctx, slidingMembershipKey{}, membership)
+		if err = syncer.ProcessResponse(syncCtx, v3Resp, cursors.Pos); err != nil {
 			return err
 		}
 		cursors.Pos = resp.Pos

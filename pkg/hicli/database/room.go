@@ -31,9 +31,9 @@ const (
 		       unread_highlights, unread_notifications, unread_messages, marked_unread, prev_batch
 		FROM room
 	`
-	getRoomsBySortingTimestampQuery = getRoomBaseQuery + `WHERE sorting_timestamp < $1 AND sorting_timestamp > 0 AND room_type<>'m.space' ORDER BY sorting_timestamp DESC LIMIT $2`
-	getRoomsByModTimestampQuery     = getRoomBaseQuery + `WHERE mod_timestamp > $1`
-	getRoomsByTypeQuery             = getRoomBaseQuery + `WHERE room_type = $1`
+	getRoomsBySortingTimestampQuery = getRoomBaseQuery + `WHERE room_id NOT IN (SELECT room_id FROM left_room) AND sorting_timestamp < $1 AND sorting_timestamp > 0 AND room_type<>'m.space' ORDER BY sorting_timestamp DESC LIMIT $2`
+	getRoomsByModTimestampQuery     = getRoomBaseQuery + `WHERE room_id NOT IN (SELECT room_id FROM left_room) AND mod_timestamp > $1`
+	getRoomsByTypeQuery             = getRoomBaseQuery + `WHERE room_id NOT IN (SELECT room_id FROM left_room) AND room_type = $1`
 	getRoomByIDQuery                = getRoomBaseQuery + `WHERE room_id = $1`
 	ensureRoomExistsQuery           = `
 		INSERT INTO room (room_id) VALUES ($1)
@@ -111,6 +111,34 @@ type RoomQuery struct {
 
 func (rq *RoomQuery) Get(ctx context.Context, roomID id.RoomID) (*Room, error) {
 	return rq.QueryOne(ctx, getRoomByIDQuery, roomID)
+}
+
+func (rq *RoomQuery) GetJoined(ctx context.Context, roomID id.RoomID) (*Room, error) {
+	return rq.QueryOne(ctx, getRoomByIDQuery+" AND room_id NOT IN (SELECT room_id FROM left_room)", roomID)
+}
+
+func (rq *RoomQuery) IsArchived(ctx context.Context, roomID id.RoomID) (bool, error) {
+	var archived bool
+	err := rq.GetDB().QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM room INNER JOIN left_room ON room.room_id = left_room.room_id WHERE room.room_id = $1)`, roomID).Scan(&archived)
+	return archived, err
+}
+
+func (rq *RoomQuery) GetArchivedSince(ctx context.Context, since int64) ([]*Room, error) {
+	return rq.QueryMany(ctx, getRoomBaseQuery+" WHERE room_id IN (SELECT room_id FROM left_room WHERE mod_timestamp > $1) ORDER BY room_id", since)
+}
+
+func (rq *RoomQuery) Archive(ctx context.Context, roomID id.RoomID) error {
+	if err := rq.Exec(ctx, addLeftRoomRowQuery, roomID); err != nil {
+		return err
+	}
+	return rq.Exec(ctx, `UPDATE room SET unread_messages=0, unread_notifications=0, unread_highlights=0, marked_unread=false, mod_timestamp=unixepoch('subsec')*1000 WHERE room_id=$1`, roomID)
+}
+
+func (rq *RoomQuery) Rejoin(ctx context.Context, roomID id.RoomID) error {
+	if err := rq.Exec(ctx, "DELETE FROM left_room WHERE room_id=$1", roomID); err != nil {
+		return err
+	}
+	return rq.Exec(ctx, "UPDATE room SET mod_timestamp=unixepoch('subsec')*1000 WHERE room_id=$1", roomID)
 }
 
 func (rq *RoomQuery) GetBySortTS(ctx context.Context, maxTS time.Time, limit int) ([]*Room, error) {
@@ -191,7 +219,15 @@ const (
 
 const PrevBatchPaginationComplete = "fi.mau.gomuks.pagination_complete"
 
+type LeaveInfo struct {
+	Membership event.Membership `json:"membership"`
+	Sender     id.UserID        `json:"sender"`
+	Reason     string           `json:"reason,omitempty"`
+	Timestamp  int64            `json:"timestamp"`
+}
+
 type Room struct {
+	Leave           *LeaveInfo                   `json:"leave,omitempty"`
 	ID              id.RoomID                    `json:"room_id"`
 	CreationContent *event.CreateEventContent    `json:"creation_content,omitempty"`
 	Tombstone       *event.TombstoneEventContent `json:"tombstone,omitempty"`

@@ -41,7 +41,7 @@ const (
 	getRoomAccountDataUpdatedAfterQuery = `
 		SELECT user_id, room_id, type, content
 		FROM room_account_data INDEXED BY room_account_data_mod_timestamp_idx
-		WHERE user_id = $1 AND mod_timestamp > $2
+ WHERE user_id = $1 AND mod_timestamp > $2 AND room_id NOT IN (SELECT room_id FROM left_room)
 	`
 	getOneGlobalAccountDataQuery = `
 		SELECT user_id, '', type, content FROM account_data WHERE user_id = $1 AND type = $2

@@ -49,6 +49,7 @@ const (
 	findSharedRoomsQuery = `
 		SELECT room_id FROM current_state
 		WHERE event_type = 'm.room.member' AND state_key = $1 AND membership = 'join'
+			AND room_id NOT IN (SELECT room_id FROM left_room)
 	`
 )
 

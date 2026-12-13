@@ -22,7 +22,7 @@ const (
 			COALESCE(SUM(CASE WHEN unread_type & 0001 THEN 1 ELSE 0 END), 0) AS messages
 		FROM timeline
 		JOIN event ON event.rowid = timeline.event_rowid
-		WHERE timeline.room_id = $1 AND timeline.rowid > (
+		WHERE timeline.room_id = $1 AND $1 NOT IN (SELECT room_id FROM left_room) AND timeline.rowid > (
 			SELECT MAX(t.rowid)
 			FROM receipt r
 			JOIN event e ON e.event_id = r.event_id

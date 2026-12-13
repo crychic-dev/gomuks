@@ -201,9 +201,17 @@ func (h *HiClient) postProcessSyncResponse(ctx context.Context, resp *mautrix.Re
 		h.Client.Client.Timeout = 3 * h.RequestTimeout
 	}
 	if since == "" || h.sendInitSyncToClients {
+
 		h.sendInitSyncToClients = false
 		zerolog.Ctx(ctx).Info().Msg("Init sync complete, dispatching chunked room list to clients")
 		for payload := range h.GetInitialSync(ctx, 100, 0) {
+			if payload.ClearState && len(resp.Rooms.Leave) > 0 {
+				remaining := maps.Clone(resp.Rooms.Leave)
+				for _, room := range payload.ArchivedRooms {
+					delete(remaining, room.ID)
+				}
+				payload.LeftRooms = slices.Collect(maps.Keys(remaining))
+			}
 			payload.Since = ptr.Ptr("")
 			h.EventHandler(payload)
 		}
@@ -318,7 +326,7 @@ func (h *HiClient) processSyncResponse(ctx context.Context, resp *mautrix.RespSy
 	}
 	if syncCtx != nil && len(syncCtx.changedDMs) > 0 {
 		for roomID, newDMUserID := range syncCtx.changedDMs {
-			existingRoomData, err := h.DB.Room.Get(ctx, roomID)
+			existingRoomData, err := h.DB.Room.GetJoined(ctx, roomID)
 			if err != nil {
 				return fmt.Errorf("failed to get room data for %s to update DM user ID: %w", roomID, err)
 			} else if existingRoomData == nil || ptr.Val(existingRoomData.DMUserID) == newDMUserID {
@@ -399,12 +407,26 @@ func (h *HiClient) processSyncJoinedRoom(ctx context.Context, roomID id.RoomID, 
 	existingRoomData, err := h.DB.Room.Get(ctx, roomID)
 	if err != nil {
 		return fmt.Errorf("failed to get room data: %w", err)
-	} else if existingRoomData == nil {
+	}
+	var wasArchived bool
+	if existingRoomData != nil {
+		wasArchived, err = h.DB.Room.IsArchived(ctx, roomID)
+		if err != nil {
+			return fmt.Errorf("failed to check archived room state: %w", err)
+		}
+	}
+	if membership, sliding := ctx.Value(slidingMembershipKey{}).(map[id.RoomID]event.Membership); sliding {
+		if _, listed := membership[roomID]; !listed && (existingRoomData == nil || wasArchived) {
+			return nil
+		}
+	}
+	if existingRoomData == nil {
 		isNewRoom = true
 		err = h.DB.Room.CreateRow(ctx, roomID)
 		if err != nil {
 			return fmt.Errorf("failed to ensure room row exists: %w", err)
 		}
+		h.clearLeftState(roomID)
 		existingRoomData = &database.Room{
 			ID: roomID,
 			// Hack to set a default value for SortingTimestamp which is before all existing rooms,
@@ -413,6 +435,16 @@ func (h *HiClient) processSyncJoinedRoom(ctx context.Context, roomID id.RoomID, 
 		}
 	}
 
+	if wasArchived {
+		isNewRoom = true
+		if err = h.DB.Room.Rejoin(ctx, roomID); err != nil {
+			return err
+		}
+		if err = h.DB.InvitedRoom.Delete(ctx, roomID); err != nil {
+			return err
+		}
+		h.clearLeftState(roomID)
+	}
 	accountData := make(map[event.Type]*database.AccountData, len(room.AccountData.Events))
 	for _, evt := range room.AccountData.Events {
 		evt.Type.Class = event.AccountDataEventType
@@ -468,10 +500,14 @@ func (h *HiClient) processSyncJoinedRoom(ctx context.Context, roomID id.RoomID, 
 }
 
 func (h *HiClient) processSyncLeftRoom(ctx context.Context, roomID id.RoomID, room *mautrix.SyncLeftRoom) error {
-	zerolog.Ctx(ctx).Debug().Stringer("room_id", roomID).Msg("Deleting left room")
-	err := h.DB.Room.Delete(ctx, roomID)
+	archived, err := h.archiveLeftRoom(ctx, roomID, room)
 	if err != nil {
-		return fmt.Errorf("failed to delete room: %w", err)
+		return err
+	}
+	if archived == nil {
+		if err = h.DB.Room.Delete(ctx, roomID); err != nil {
+			return err
+		}
 	}
 	err = h.DB.InvitedRoom.Delete(ctx, roomID)
 	if err != nil {
@@ -483,6 +519,10 @@ func (h *HiClient) processSyncLeftRoom(ctx context.Context, roomID id.RoomID, ro
 	}
 	syncCtx, ok := ctx.Value(syncContextKey).(*syncContext)
 	if ok {
+		delete(syncCtx.evt.Rooms, roomID)
+		if archived != nil {
+			syncCtx.evt.ArchivedRooms = append(syncCtx.evt.ArchivedRooms, archived)
+		}
 		syncCtx.evt.LeftRooms = append(syncCtx.evt.LeftRooms, roomID)
 	}
 	return nil
@@ -1294,12 +1334,12 @@ func (h *HiClient) processStateAndTimeline(
 		return err
 	}
 	// TODO why is *old* unread count sometimes zero when processing the read receipt that is making it zero?
-	if syncCtx != nil && (roomChanged || len(accountData) > 0 || len(newOwnReceipts) > 0 || len(receipts) > 0 || len(timelineRowTuples) > 0 || len(allNewEvents) > 0 || len(newStickyRows) > 0) {
+	if syncCtx != nil && (isNewRoom || roomChanged || len(accountData) > 0 || len(newOwnReceipts) > 0 || len(receipts) > 0 || len(timelineRowTuples) > 0 || len(allNewEvents) > 0 || len(newStickyRows) > 0) {
 		for _, receipt := range receipts {
 			receipt.RoomID = ""
 		}
 		roomID := room.ID
-		if !syncRoomChanged {
+		if !isNewRoom && !syncRoomChanged {
 			room = nil
 		}
 		syncCtx.evt.Rooms[roomID] = &jsoncmd.SyncRoom{

@@ -52,12 +52,12 @@ const (
 		ORDER BY timestamp ASC
 	`
 	getMentionEventsQuery = getEventBaseQuery + `
-		WHERE timestamp <= $1 AND unread_type > 0 AND (unread_type & $2) != 0
+		WHERE room_id NOT IN (SELECT room_id FROM left_room) AND timestamp <= $1 AND unread_type > 0 AND (unread_type & $2) != 0
 		ORDER BY timestamp DESC
 		LIMIT $3
 	`
 	getMentionEventsInRoomQuery = getEventBaseQuery + `
-		WHERE timestamp <= $1 AND unread_type > 0 AND (unread_type & $2) != 0 AND room_id = $4
+		WHERE room_id NOT IN (SELECT room_id FROM left_room) AND timestamp <= $1 AND unread_type > 0 AND (unread_type & $2) != 0 AND room_id = $4
 		ORDER BY timestamp DESC
 		LIMIT $3
 	`
@@ -186,6 +186,8 @@ func (eq *EventQuery) Search(
 		for _, room := range rooms {
 			args = append(args, room)
 		}
+	} else {
+		wheres = append(wheres, "room_id NOT IN (SELECT room_id FROM left_room)")
 	}
 	if len(senders) > 0 {
 		wheres = append(wheres, fmt.Sprintf("sender IN (%s)", strings.TrimSuffix(strings.Repeat("?,", len(senders)), ",")))

@@ -38,6 +38,17 @@ var isDatabaseBusyError = func(error) bool {
 func (h *hiSyncer) ProcessResponse(ctx context.Context, resp *mautrix.RespSync, since string) error {
 	c := (*HiClient)(h)
 	c.lastSync = time.Now()
+	if !c.leftSnapshotChecked && c.VerificationState.IsVerified {
+		sliding := c.useSlidingSync()
+		if progress := c.SlidingProgress(); !sliding || (progress != nil && progress.Done) {
+			c.leftSnapshotChecked = true
+			if (sliding || since != "") && !c.ForgetForcedUponLeave.Load() {
+				if err := c.addLeftSnapshot(ctx, resp); err != nil {
+					zerolog.Ctx(ctx).Warn().Err(err).Msg("Failed to load left rooms")
+				}
+			}
+		}
+	}
 	if since != "" {
 		ctx = context.WithValue(ctx, syncContextKey, &syncContext{evt: &jsoncmd.SyncComplete{
 			Since:           &since,
@@ -107,6 +118,7 @@ func (h *hiSyncer) GetFilterJSON(_ id.UserID) *mautrix.Filter {
 			NotRooms: []id.RoomID{"*"},
 		},
 		Room: &mautrix.RoomFilter{
+			IncludeLeave: true,
 			State: &mautrix.FilterPart{
 				LazyLoadMembers: true,
 			},

@@ -76,14 +76,14 @@ func (h *HiClient) processStateReset(ctx context.Context, roomID id.RoomID, err 
 		log.Debug().Msg("Fetching state failed, but room is still in joined rooms")
 		return false
 	}
-	log.Info().Msg("Fetching room state failed and room is not in joined rooms, deleting from database")
-	err = h.DB.Room.Delete(ctx, roomID)
-	if err != nil {
-		log.Err(err).Msg("Failed to delete room from database after state reset")
+	if h.ForgetForcedUponLeave.Load() {
+		err = h.PurgeLeftRoom(ctx, roomID)
+	} else {
+		err = h.ArchiveLeftRoom(ctx, roomID)
 	}
-	h.EventHandler(&jsoncmd.SyncComplete{
-		LeftRooms: []id.RoomID{roomID},
-	})
+	if err != nil {
+		log.Err(err).Msg("Failed to process left room after state reset")
+	}
 	return true
 }
 
@@ -448,6 +448,9 @@ func (h *HiClient) PaginateServer(ctx context.Context, roomID id.RoomID, limit i
 	}
 	resp, err := h.Client.Messages(ctx, roomID, room.PrevBatch, "", mautrix.DirectionBackward, nil, limit)
 	if err != nil {
+		if archived, _ := h.DB.Room.IsArchived(ctx, roomID); archived && errors.Is(err, mautrix.MForbidden) {
+			return &jsoncmd.PaginationResponse{}, nil
+		}
 		return nil, fmt.Errorf("failed to get messages from server: %w", err)
 	}
 	zerolog.Ctx(ctx).Debug().
