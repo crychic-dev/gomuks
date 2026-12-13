@@ -33,7 +33,7 @@ func TestNormalizeUnstableResponse(t *testing.T) {
 			{"type": "m.room.member", "state_key": "@me:x", "sender": "@me:x", "content": {"membership": "join"}},
 			{"type": "m.room.member", "state_key": "@me:x", "sender": "@a:x", "content": {"membership": "ban"}}
 		]},
-		"!j:x": {"timeline": [{"type": "m.room.message", "sender": "@a:x", "content": {}}]}
+		"!j:x": {"unstable_expanded_timeline": true, "timeline": [{"type": "m.room.message", "sender": "@a:x", "content": {}}]}
 	}}`)
 	var resp Response
 	if err := json.Unmarshal(data, &resp); err != nil {
@@ -47,6 +47,10 @@ func TestNormalizeUnstableResponse(t *testing.T) {
 		if got := resp.Rooms[roomID].Membership; got != m {
 			t.Errorf("%s: membership %s, want %s", roomID, got, m)
 		}
+	}
+	j := resp.Rooms["!j:x"]
+	if !j.ExpandedTimeline {
+		t.Error("unstable_expanded_timeline not mapped")
 	}
 	if len(resp.Rooms["!i:x"].StrippedState) != 1 {
 		t.Error("invite_state not mapped to stripped_state")
