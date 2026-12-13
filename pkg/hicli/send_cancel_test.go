@@ -173,8 +173,8 @@ func TestCancelStartedSendFailsThenDeletes(t *testing.T) {
 	if sc := ts.waitComplete(t, evt.TransactionID); sc.Error == nil || errors.Is(sc.Error, ErrSendCanceled) {
 		t.Fatalf("started send error = %v, want a send failure", sc.Error)
 	}
-	if stored := ts.stored(t, evt.TransactionID); stored == nil || stored.SendError == "" {
-		t.Fatalf("started send stored as %+v, want a failed local echo", stored)
+	if stored := ts.stored(t, evt.TransactionID); stored == nil || stored.SendError != SendErrorAborted {
+		t.Fatalf("started send stored as %+v, want an aborted local echo", stored)
 	}
 
 	if err := ts.client.CancelSend(t.Context(), evt.TransactionID); err != nil {

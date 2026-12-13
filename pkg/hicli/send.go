@@ -406,10 +406,14 @@ func (h *HiClient) Resend(ctx context.Context, txnID string) (*database.Event, e
 // deleted before it reached the homeserver.
 var ErrSendCanceled = errors.New("send canceled")
 
+// SendErrorAborted is the SendError of a send whose started request
+// CancelSend aborted. The homeserver may still have received it.
+const SendErrorAborted = "send aborted"
+
 // errCancelRequested is the context cause CancelSend gives an in-flight send.
 // The HTTP error of an aborted request wraps this cause, so it must differ
 // from ErrSendCanceled or an aborted request would read as a deletion.
-var errCancelRequested = errors.New("canceled by user")
+var errCancelRequested = errors.New(SendErrorAborted)
 
 // CancelSend cancels an unsent local echo. A queued or encrypting send and a
 // failed send are deleted and reported as a SendComplete with ErrSendCanceled.
@@ -644,6 +648,9 @@ func (h *HiClient) actuallySend(
 	resp, err = h.Client.SendMessageEvent(ctx, room.ID, evtType, sendContent, req)
 	if err != nil {
 		dbEvt.SendError = err.Error()
+		if errors.Is(context.Cause(ctx), errCancelRequested) {
+			dbEvt.SendError = SendErrorAborted
+		}
 		err = fmt.Errorf("failed to send event: %w", err)
 		return
 	}
