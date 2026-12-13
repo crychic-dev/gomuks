@@ -35,6 +35,7 @@ import (
 
 	"go.mau.fi/gomuks/pkg/hicli/database"
 	"go.mau.fi/gomuks/pkg/hicli/jsoncmd"
+	"go.mau.fi/gomuks/pkg/slidingsync"
 )
 
 type HiClient struct {
@@ -69,6 +70,10 @@ type HiClient struct {
 	LogoutFunc   func(context.Context) error
 
 	RemoveFallbacks bool
+
+	// SlidingCursors enables MSC4186 sliding sync when the server supports it; nil keeps /v3/sync.
+	SlidingCursors slidingsync.CursorStore
+	slidingConn    *slidingsync.Conn
 
 	firstSyncReceived     bool
 	sendInitSyncToClients bool
@@ -477,7 +482,7 @@ func (h *HiClient) Sync() {
 	go h.LoadPushRules(h.Log.WithContext(ctx))
 	ctx = log.WithContext(ctx)
 	log.Info().Msg("Starting syncing")
-	err := h.Client.SyncWithContext(ctx)
+	err := h.runSync(ctx)
 	if err != nil && ctx.Err() == nil {
 		h.markSyncErrored(err, true)
 		log.Err(err).Msg("Fatal error in syncer")
